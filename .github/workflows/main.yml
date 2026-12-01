@@ -1,172 +1,149 @@
-name: twreg-public-allinone
+name: CDK 挖矿任务
 
-# 放在【公开仓库】里跑的入口 —— 全自动出口链版（allinone 分支）
-#
-# 出口顺序：VPNGate → UR → WARP → 直连，全部失败才结束。
-# 只需要填 4 个参数：runner 数 / 每 runner 线程数 / 每线程账号数 / 是否上传（默认开）。
-#
-# 公开仓库配置：
-#   Variables: PRIVATE_REPO_ACCESS_KEY（读私有仓库的 PAT）、API_BASE_URL（前端 IP，可选）
-#   Secrets  : API_TOKEN（上传接口令牌，可选）、artifact_pass（加密账号，建议）
 on:
   workflow_dispatch:
     inputs:
-      runners:
-        description: "runner 数量（每个 runner 一个 job，推荐 256）"
+      FRONT_IP:
+        description: '前端服务器 IP 地址'
+        required: true
+        type: string
+        default: '198.44.182.19'
+      THREAD:
+        description: '每个 Job 内的线程数量'
+        required: true
+        type: string
+        default: '50'
+      JOB_COUNT:
+        description: '并行 Job 数量（矩阵上限 256，配合 max-parallel 控制同时运行数）'
+        required: true
+        type: string
+        default: '256'
+      REWARD_CAMPAIGN_ID:
+        description: '掉宝活动 UUID（留空=自动解析；获取方法见 README）'
         required: false
-        default: "1"
-      workers:
-        description: "每个 runner 的线程数"
+        type: string
+        default: ''
+      FOLLOW_CHANNEL:
+        description: '挂宝前是否关注直播间（关注大概率被 Twitch 手机验证关卡挡住，见 README）'
         required: false
-        default: "3"
-      accounts:
-        description: "每个线程注册账号数"
+        type: boolean
+        default: true
+      PREFER_NOSTOCK:
+        description: '是否优先处理暂无库存账号（取到这类号先试领码，没补货整挂一轮再试，仍没补货才标记缺货）'
         required: false
-        default: "15"
-      upload:
-        description: "上传账号到服务器: 1=上传 0=只加密上传 artifact"
-        required: false
-        default: "1"
-
-concurrency:
-  group: twreg-public-allinone-${{ github.ref }}
-  cancel-in-progress: false
+        type: boolean
+        default: false
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.m.outputs.matrix }}
+      front-ip: ${{ steps.config.outputs.front-ip }}
+      thread-count: ${{ steps.config.outputs.thread-count }}
+      job-count: ${{ steps.config.outputs.job-count }}
+      job-indices: ${{ steps.config.outputs.job-indices }}
+      reward-campaign-id: ${{ steps.config.outputs.reward-campaign-id }}
+      follow-channel: ${{ steps.config.outputs.follow-channel }}
+      prefer-nostock: ${{ steps.config.outputs.prefer-nostock }}
     steps:
-      - id: m
-        env:
-          N: ${{ inputs.runners }}
+      - name: 解析参数
+        id: config
         run: |
-          M=$(python3 -c "import json,os;n=max(1,min(256,int(os.environ.get('N') or 1)));print(json.dumps(list(range(n))))")
-          echo "matrix=$M" >> "$GITHUB_OUTPUT"
+          IP="${{ github.event.inputs.FRONT_IP }}"
+          TH="${{ github.event.inputs.THREAD }}"
+          JC="${{ github.event.inputs.JOB_COUNT }}"
+          RC="${{ github.event.inputs.REWARD_CAMPAIGN_ID }}"
+          FC="${{ github.event.inputs.FOLLOW_CHANNEL }}"
+          PN="${{ github.event.inputs.PREFER_NOSTOCK }}"
 
-  reg:
+          echo "收到输入: FRONT_IP=${IP} THREAD=${TH} JOB_COUNT=${JC} REWARD_CAMPAIGN_ID='${RC}' FOLLOW_CHANNEL=${FC} PREFER_NOSTOCK=${PN}"
+
+          if [ -z "$IP" ]; then
+            echo "错误: FRONT_IP 不能为空"
+            exit 1
+          fi
+          if ! [[ "$TH" =~ ^[0-9]+$ ]] || [ "$TH" -lt 1 ]; then
+            echo "错误: THREAD 不合法 ($TH)（应为正整数，如 50）"
+            exit 1
+          fi
+          if ! [[ "$JC" =~ ^[0-9]+$ ]] || [ "$JC" -lt 1 ]; then
+            echo "错误: JOB_COUNT 不合法 ($JC)（应为正整数，如 10）"
+            exit 1
+          fi
+          if [ -n "$RC" ] && ! [[ "$RC" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+            echo "错误: REWARD_CAMPAIGN_ID 不是合法 UUID ($RC)"
+            echo "      这个字段留空即可——脚本会自己解析活动 ID；"
+            echo "      要固定活动时才填 36 位 UUID，例如 ef0b8279-7af5-4519-81a1-0233b2226ec5"
+            exit 1
+          fi
+
+          echo "front-ip=${IP}" >> $GITHUB_OUTPUT
+          echo "thread-count=${TH}" >> $GITHUB_OUTPUT
+          echo "job-count=${JC}" >> $GITHUB_OUTPUT
+          echo "reward-campaign-id=${RC}" >> $GITHUB_OUTPUT
+          echo "follow-channel=${FC}" >> $GITHUB_OUTPUT
+          echo "prefer-nostock=${PN}" >> $GITHUB_OUTPUT
+
+          INDICES=$(python3 -c "import json; print(json.dumps(list(range(int('$JC')))))")
+          echo "job-indices=${INDICES}" >> $GITHUB_OUTPUT
+
+  worker:
     needs: prepare
-    runs-on: windows-latest
-    timeout-minutes: 350
+    runs-on: ubuntu-latest
     strategy:
-      fail-fast: false
       matrix:
-        run: ${{ fromJson(needs.prepare.outputs.matrix) }}
-    env:
-      PYTHONIOENCODING: utf-8
-      PYTHONUTF8: "1"
-      LOG_MASK: "1"
+        idx: ${{ fromJson(needs.prepare.outputs.job-indices) }}
+      fail-fast: false
+      max-parallel: 10
+
     steps:
-      - name: 检出私有仓库代码
+      - name: 检出代码
         uses: actions/checkout@v4
-        with:
-          repository: xbox-cn/twreg_ruyijs
-          ref: allinone
-          token: ${{ secrets.PRIVATE_REPO_ACCESS_KEY || vars.PRIVATE_REPO_ACCESS_KEY }}
 
       - name: 安装 Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-          cache: pip
+          python-version: '3.11'
 
-      - name: 安装依赖
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-          python -m pip install "ruyijs>=0.4.1"
-          python -c "import ruyijs; print('ruyijs', ruyijs.__version__)"
-
-      - name: 安装 OpenVPN（VPNGate）
-        shell: pwsh
-        run: |
-          $exe = 'C:/Program Files/OpenVPN/bin/openvpn.exe'
-          if (Test-Path $exe) { Write-Host "openvpn already installed"; exit 0 }
-          choco install openvpn --no-progress -y
-          if (-not (Test-Path $exe)) { Write-Host "::warning::openvpn 安装失败，VPNGate 将跳过" }
-
-      - name: 下载预编译 ur-socks
-        shell: bash
+      - name: 拉取执行脚本
         env:
-          GH_TOKEN: ${{ secrets.PRIVATE_REPO_ACCESS_KEY || vars.PRIVATE_REPO_ACCESS_KEY }}
+          REPO_PAT: ${{ secrets.PRIVATE_REPO_PAT }}
         run: |
-          gh release download ur-socks --repo xbox-cn/twreg_ruyijs --pattern ur-socks.exe --output ur-socks.exe --clobber
-          ls -lh ur-socks.exe
+          git clone --quiet --depth 1 \
+            "https://x-access-token:${REPO_PAT}@github.com/xbox-cn/Tw_Cdk.git" \
+            _runner
 
-      - name: 建立出口链并注册（必须同一 step）
-        shell: pwsh
+      - name: 安装 Python 依赖
+        run: |
+          pip install --upgrade pip
+          pip install httpx
+
+      - name: 执行 CDK 挖矿（Job #${{ matrix.idx }}）
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ALLINONE: "1"
-          ALLINONE_ORDER: "vpngate,ur,warp,direct"
-          EGRESS_ROTATE_AFTER: "2"
-          PROXY_SERVER: direct
-          VPNGATE_ENABLED: "1"
-          VPNGATE_OPENVPN: 'C:/Program Files/OpenVPN/bin/openvpn.exe'
-          VPNGATE_NODES: "100"
-          VPNGATE_ATTEMPTS: "2"
-          VPNGATE_ROTATE_ATTEMPTS: "2"
-          VPNGATE_TIMEOUT: "25"
-          VPNGATE_MIN_NODES: "5"
-          VPNGATE_FETCH_ROUNDS: "2"
-          VPNGATE_MIN_VALID: "2"
-          VPNGATE_VALIDATE_MAX: "3"
-          VPNGATE_POOL_ROUNDS: "2"
-          VPNGATE_REFRESH_ROUNDS: "1"
-          UR_INSTANCES: "1"
-          UR_AUTO_ACCOUNTS: "1"
-          UR_PROBE: "1"
-          UR_PROBE_RETRIES: "2"
-          UR_BASE_PORT: "9001"
-          WARP_CORE: "awg"
-          WARP_PORT: "7890"
-          WARP_READY_TIMEOUT: "30"
-          WORKERS: ${{ inputs.workers }}
-          ACCOUNTS: ${{ inputs.accounts }}
-          MAIL_API_URL: ${{ vars.MAIL_API_URL || 'https://mail.minecraft.fashion' }}
-          MAIL_DOMAINS: "*.jsip.us"
-          ENABLE_UPLOAD: ${{ inputs.upload }}
-          API_BASE_URL: ${{ vars.API_BASE_URL || secrets.API_BASE_URL || 'http://192.255.172.250:5000' }}
-          API_TOKEN: ${{ secrets.API_TOKEN || vars.API_TOKEN }}
+          PYTHONUNBUFFERED: "1"
+          REWARD_CAMPAIGN_ID: ${{ needs.prepare.outputs.reward-campaign-id }}
+          FOLLOW_CHANNEL: ${{ needs.prepare.outputs.follow-channel }}
+          PREFER_NOSTOCK: ${{ needs.prepare.outputs.prefer-nostock }}
         run: |
-          python warmup.py
-          python run_ruyi.py
-
-      - name: 断开 VPNGate
-        if: always()
-        shell: pwsh
-        run: python vpngate.py --down
-
-      - name: 加密账号目录
-        if: always()
-        shell: bash
-        env:
-          ARTIFACT_PASS: ${{ secrets.artifact_pass }}
-        run: |
-          if [ -d accounts ] && [ -n "$(ls -A accounts 2>/dev/null)" ]; then
-            if [ -n "$ARTIFACT_PASS" ]; then
-              tar -czf accounts.tar.gz accounts logs 2>/dev/null || tar -czf accounts.tar.gz accounts
-              openssl enc -aes-256-cbc -pbkdf2 -salt -in accounts.tar.gz -out accounts.tar.gz.enc -pass "pass:$ARTIFACT_PASS"
-              rm -f accounts.tar.gz
-              echo "encrypted: accounts.tar.gz.enc"
-            else
-              echo "::warning::未配置 artifact_pass，账号不会上传（避免公开泄露）"
+          cd _runner
+          python3 -u main.py ${{ needs.prepare.outputs.front-ip }} ${{ needs.prepare.outputs.thread-count }} 2>&1 | while IFS= read -r line; do
+            if [[ "$line" =~ CDK[[:space:]]*[=:][[:space:]]*([A-Z0-9][A-Z0-9-]+) ]]; then
+              echo "::add-mask::${BASH_REMATCH[1]}"
             fi
-          else
-            echo "no accounts produced"
-          fi
+            echo "$line"
+          done
 
-      - name: 上传加密产物
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: allinone-accounts-run${{ matrix.run }}-${{ github.run_id }}
-          path: |
-            accounts.tar.gz.enc
-            logs/
-            vpngate-data/openvpn.log
-            ur-socks-*.log
-            ur_accounts.jsonl
-          retention-days: 14
-          if-no-files-found: warn
+  summary:
+    needs: [prepare, worker]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: 完成
+        run: |
+          echo "全部 CDK 挖矿任务执行完毕。"
+          echo "FRONT_IP: ${{ needs.prepare.outputs.front-ip }}"
+          echo "线程数: ${{ needs.prepare.outputs.thread-count }}"
+          echo "Job 数: ${{ needs.prepare.outputs.job-count }}"
+          echo "活动 ID: ${{ needs.prepare.outputs.reward-campaign-id || '自动解析' }}"
+          echo "关注直播间: ${{ needs.prepare.outputs.follow-channel }}"
+          echo "暂无库存优先: ${{ needs.prepare.outputs.prefer-nostock }}"
